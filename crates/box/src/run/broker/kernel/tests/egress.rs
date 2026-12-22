@@ -468,6 +468,56 @@ fn a_marked_failure_fails_curl_as_a_transport_error_on_both_schemes() {
     }
 }
 
+/// An `https://` `curl` whose gateway listener never accepts exits 28 after the two-second bound.
+#[test]
+fn a_stalled_gateway_listener_fails_https_curl_as_a_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a stalled gateway");
+    let address = listener.local_addr().expect("the listener has an address");
+    let mut held = Vec::new();
+    for _ in 0..256 {
+        match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(50)) {
+            Ok(stream) => held.push(stream),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    || error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                break;
+            }
+            Err(error) => panic!("required setup: filling the accept queue failed: {error}"),
+        }
+    }
+    match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(80)) {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::TimedOut
+                || error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok(_) => panic!("required setup: the stalled listener accepted a connection"),
+        Err(error) => panic!("required setup: a loopback dial did not stall: {error}"),
+    }
+
+    let started = std::time::Instant::now();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(run(Some(routing(address)), "curl -sS https://a.example/"));
+    });
+    let (status, stdout, stderr) = finished
+        .recv_timeout(Duration::from_secs(4))
+        .expect("https curl returned inside the production bound");
+    let elapsed = started.elapsed();
+    assert_eq!(status, 28, "{stdout} {stderr}");
+    assert_eq!(stderr.trim(), "curl: (28) Operation timed out", "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        elapsed >= Duration::from_millis(1500),
+        "the production bound is two seconds: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "the stalled gateway dial returned near its bound: {elapsed:?}"
+    );
+    drop(held);
+    drop(listener);
+}
+
 #[test]
 fn an_oversized_refusal_keeps_its_reason_on_both_schemes() {
     let late = format!("{}late reason\n", "\n".repeat(16 * 1024));

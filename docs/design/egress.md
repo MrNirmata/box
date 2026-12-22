@@ -136,8 +136,9 @@ flowchart TD
    `output.connected` false, and the decision record stays the permit, as for an address that
    refuses the dial.
 3. Before it dials each pinned address, in order, the gateway decides `net:connect` again, with the
-   address. A deny stops the request. The first permitted address that answers is the one the
-   gateway uses, and it decides no later address.
+   address. A deny stops the request. Each dial waits at most the time left of a two-second connect
+   budget for that request. The first permitted address that answers is the one the gateway uses,
+   and it decides no later address. When the budget is gone, the gateway dials no further address.
 
 The gateway represents addresses in two fields. `ip4` holds an IPv4 address in dotted-quad form.
 `ip6` holds an IPv6 address in compressed lowercase form. Some IPv6 addresses also carry an IPv4

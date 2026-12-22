@@ -227,7 +227,9 @@ for it, as for the agent's own traffic. The Shell raises no network decision of 
 Shell's outbound HTTP goes through the egress
 gateway](decisions.md#shell-network-goes-through-the-egress-gateway). Before sending a request, the
 Shell refuses URLs naming `localhost` or a literal local address. See [how traffic reaches the
-gateway](./egress.md#how-traffic-reaches-the-gateway).
+gateway](./egress.md#how-traffic-reaches-the-gateway). For an `https://` request, the Shell waits at
+most two seconds for the gateway's loopback listener to accept. If the listener does not accept
+within those two seconds, the request fails.
 
 A refusal from the gateway fails the command. The gateway marks each refusal it writes, and the
 Shell turns a marked response into an error, so `curl` exits non-zero and prints no response body.

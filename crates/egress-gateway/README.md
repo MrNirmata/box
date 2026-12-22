@@ -113,7 +113,8 @@ unconstructible.
 ## Destination Decisions
 
 Every connection is decided twice through `EffectInterceptor`: on the host before resolution, and
-on each resolved, pinned address before its socket opens. The gateway holds no destination deny
+on each resolved, pinned address before its socket opens. Each of those dials waits at most the
+time left of a two-second connect budget for the request. The gateway holds no destination deny
 list of its own. A metadata or link-local address is refused by a policy `forbid` on
 `context.input.ip4` or `context.input.ip6`, one clause per address family.
 

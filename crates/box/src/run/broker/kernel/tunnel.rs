@@ -2,6 +2,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -109,17 +110,27 @@ pub(super) async fn send(
     super::shell_response(response, req.max_response).await
 }
 
+/// The longest the Shell waits for the gateway's own loopback listener to accept.
+const GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Open a CONNECT tunnel to `authority`; a refusal the gateway wrote keeps its reason.
 async fn open(egress: &EgressRouting, authority: &str) -> io::Result<hyper::upgrade::Upgraded> {
+    open_within(egress, authority, GATEWAY_CONNECT_TIMEOUT).await
+}
+
+/// Open a CONNECT tunnel, bounding the loopback dial by `timeout`.
+async fn open_within(
+    egress: &EgressRouting,
+    authority: &str,
+    timeout: Duration,
+) -> io::Result<hyper::upgrade::Upgraded> {
     let proxy = url::Url::parse(&egress.proxy_target).map_err(io::Error::other)?;
     let address = format!(
         "{}:{}",
         proxy.host_str().unwrap_or("127.0.0.1"),
         proxy.port_or_known_default().unwrap_or(80)
     );
-    let stream = TcpStream::connect(address)
-        .await
-        .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error))?;
+    let stream = connect_gateway(&address, timeout).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(refused_connection)?;
@@ -179,4 +190,121 @@ fn basic_credentials(url: &url::Url) -> Option<String> {
 
 fn refused_connection(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string())
+}
+
+/// Dial the gateway, and fail with `TimedOut` when `timeout` passes first.
+async fn connect_gateway(address: &str, timeout: Duration) -> io::Result<TcpStream> {
+    match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(error)) => Err(io::Error::new(io::ErrorKind::ConnectionRefused, error)),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the egress gateway did not accept a connection",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::broker::shell::EgressRouting;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    /// A loopback listener that never accepts, with its accept queue filled so a further dial stalls.
+    struct StalledListener {
+        _listener: std::net::TcpListener,
+        _held: Vec<std::net::TcpStream>,
+        addr: std::net::SocketAddr,
+    }
+
+    impl StalledListener {
+        fn bind() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+            let addr = listener.local_addr().expect("the listener has an address");
+            let mut held = Vec::new();
+            for _ in 0..256 {
+                match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+                    Ok(stream) => held.push(stream),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::TimedOut
+                            || error.kind() == io::ErrorKind::WouldBlock =>
+                    {
+                        break;
+                    }
+                    Err(error) => {
+                        panic!("required setup: filling the accept queue failed: {error}")
+                    }
+                }
+            }
+            match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(80)) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        || error.kind() == io::ErrorKind::WouldBlock => {}
+                Ok(_) => panic!("required setup: the stalled listener accepted a connection"),
+                Err(error) => panic!("required setup: a loopback dial did not stall: {error}"),
+            }
+            Self {
+                _listener: listener,
+                _held: held,
+                addr,
+            }
+        }
+    }
+
+    fn routing(address: std::net::SocketAddr) -> EgressRouting {
+        EgressRouting {
+            proxy_target: format!("http://{address}"),
+            ca_pem: Arc::new(Vec::new()),
+        }
+    }
+
+    /// A gateway listener that never accepts fails the Shell's loopback dial with `TimedOut`
+    /// inside the bound, rather than holding the Call until the kernel gives up.
+    #[tokio::test]
+    async fn a_stalled_loopback_dial_to_the_gateway_times_out() {
+        let stalled = StalledListener::bind();
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            open_within(
+                &routing(stalled.addr),
+                "a.example:443",
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("the loopback dial returned inside the bound")
+        .expect_err("a stalled gateway dial fails");
+        let elapsed = started.elapsed();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the loopback dial returned inside the bound: {elapsed:?}"
+        );
+    }
+
+    /// Production `open` waits at most two seconds for the gateway's loopback listener.
+    #[tokio::test]
+    async fn open_bounds_a_stalled_loopback_dial_with_the_gateway_timeout() {
+        let stalled = StalledListener::bind();
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(4),
+            open(&routing(stalled.addr), "a.example:443"),
+        )
+        .await
+        .expect("the loopback dial returned inside the production bound")
+        .expect_err("a stalled gateway dial fails");
+        let elapsed = started.elapsed();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(
+            elapsed >= Duration::from_millis(1500),
+            "the production bound is two seconds: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "the production loopback dial returned near its bound: {elapsed:?}"
+        );
+    }
 }

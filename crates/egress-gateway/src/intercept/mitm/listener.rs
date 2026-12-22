@@ -4,6 +4,7 @@ use std::io;
 use std::net::TcpStream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::audit::RequestId;
 
@@ -295,6 +296,9 @@ pub(crate) fn open_governed_upstream(
     Ok((upstream, backend))
 }
 
+/// The longest one request spends dialing its pinned upstream addresses.
+const UPSTREAM_CONNECT_BUDGET: Duration = Duration::from_secs(2);
+
 /// Claim and perform pinned upstream socket attempts shared by TLS and opaque paths.
 fn open_upstream(
     state: &SharedState,
@@ -302,7 +306,22 @@ fn open_upstream(
     pinned: &PinnedDestination,
     correlation: &RequestId,
 ) -> std::result::Result<TcpStream, OpenUpstreamError> {
+    open_upstream_within(state, connect, pinned, correlation, UPSTREAM_CONNECT_BUDGET)
+}
+
+/// Dial each pinned address with the time left of `budget`, and stop when that budget is gone.
+fn open_upstream_within(
+    state: &SharedState,
+    connect: &ConnectRequest,
+    pinned: &PinnedDestination,
+    correlation: &RequestId,
+    budget: Duration,
+) -> std::result::Result<TcpStream, OpenUpstreamError> {
+    let deadline = Instant::now() + budget;
     for address in pinned.pinned_addrs() {
+        if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(1) {
+            break;
+        }
         // A deny-only floor beneath policy, not a destination list: a dial to the gateway's own
         // listener connects the gateway to itself, so the request meets the gateway in place of a
         // service and holds a second connection slot. Decided before policy, so no permit can open
@@ -370,12 +389,21 @@ fn open_upstream(
             correlation.clone(),
         );
 
-        let upstream = match TcpStream::connect(address) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let dialed = if remaining < Duration::from_millis(1) {
+            Err(io::Error::from(io::ErrorKind::TimedOut))
+        } else {
+            TcpStream::connect_timeout(&address, remaining)
+        };
+        let upstream = match dialed {
             Ok(upstream) => upstream,
             Err(error) => {
                 permit
                     .record_outcome(EffectOutcome::ConnectFailed(error.kind()))
                     .map_err(|_| OpenUpstreamError::Failed)?;
+                if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(1) {
+                    break;
+                }
                 continue;
             }
         };
@@ -1310,5 +1338,235 @@ mod tests {
         .expect("the destination connects directly");
         assert!(backend_leg.is_none(), "no backend means no re-route leg");
         drop(upstream);
+    }
+
+    /// An authority that permits every address and keeps each Connect outcome.
+    struct ConnectOutcomes {
+        recorded: Arc<Mutex<Vec<EffectOutcome>>>,
+        seen: Mutex<Vec<SocketAddr>>,
+    }
+
+    impl ConnectOutcomes {
+        fn permit_all() -> Arc<Self> {
+            Arc::new(Self {
+                recorded: Arc::new(Mutex::new(Vec::new())),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn recorded(&self) -> Vec<EffectOutcome> {
+            self.recorded.lock().unwrap().clone()
+        }
+
+        fn seen(&self) -> Vec<SocketAddr> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    struct ConnectPermit(Arc<Mutex<Vec<EffectOutcome>>>);
+    impl EffectPermit for ConnectPermit {
+        fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
+            self.0.lock().unwrap().push(outcome);
+            Ok(())
+        }
+        fn mark_indeterminate(self: Box<Self>) {}
+    }
+
+    impl EffectInterceptor for ConnectOutcomes {
+        fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+            if let EffectAttempt::Connect { address, .. } = attempt {
+                self.seen.lock().unwrap().push(*address);
+                return Ok(Box::new(ConnectPermit(Arc::clone(&self.recorded))));
+            }
+            Ok(Box::new(NoopPermit))
+        }
+    }
+
+    /// A loopback listener that never accepts, with its accept queue filled so a further dial stalls.
+    struct StalledEndpoint {
+        _listener: TcpListener,
+        _held: Vec<TcpStream>,
+        addr: SocketAddr,
+    }
+
+    impl StalledEndpoint {
+        fn bind(addr: SocketAddr) -> io::Result<Self> {
+            let listener = TcpListener::bind(addr)?;
+            let addr = listener.local_addr()?;
+            let mut held = Vec::new();
+            for _ in 0..256 {
+                match TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+                    Ok(stream) => held.push(stream),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::TimedOut
+                            || error.kind() == io::ErrorKind::WouldBlock =>
+                    {
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(80)) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        || error.kind() == io::ErrorKind::WouldBlock => {}
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "the stalled endpoint accepted a connection",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+            Ok(Self {
+                _listener: listener,
+                _held: held,
+                addr,
+            })
+        }
+    }
+
+    fn stalled_loopback() -> StalledEndpoint {
+        StalledEndpoint::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap_or_else(
+            |error| panic!("required setup: a loopback dial did not stall: {error}"),
+        )
+    }
+
+    fn stalled_second_loopback(port: u16) -> StalledEndpoint {
+        let candidates = [
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ];
+        let mut errors = Vec::new();
+        for ip in candidates {
+            match StalledEndpoint::bind(SocketAddr::new(ip, port)) {
+                Ok(endpoint) => return endpoint,
+                Err(error) => errors.push(format!("{ip}: {error}")),
+            }
+        }
+        panic!("required setup: no second loopback address stalled on port {port}: {errors:?}");
+    }
+
+    /// A destination that drops the dial records `ConnectFailed(TimedOut)` and returns inside the
+    /// budget, so a later category mapping of `TimedOut` sees that exact kind.
+    #[test]
+    fn a_stalled_upstream_dial_records_timed_out_within_the_connect_budget() {
+        let stalled = stalled_loopback();
+        let policy = ConnectOutcomes::permit_all();
+        let shared = state(policy.clone());
+        let pinned = PinnedDestination::from_ips(stalled.addr.port(), vec![stalled.addr.ip()]);
+        let budget = Duration::from_millis(150);
+        let started = std::time::Instant::now();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = open_upstream_within(
+                &shared,
+                &connect_to("stalled.test", stalled.addr.port()),
+                &pinned,
+                &RequestId::new("test"),
+                budget,
+            );
+            let _ = done.send(result.is_err());
+        });
+        let failed = finished
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the dial returned inside the bound");
+        let elapsed = started.elapsed();
+        assert!(failed, "a stalled dial fails the connect");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the dial returned inside the budget: {elapsed:?}"
+        );
+        assert_eq!(
+            policy.recorded(),
+            vec![EffectOutcome::ConnectFailed(io::ErrorKind::TimedOut)],
+            "the stalled dial records TimedOut"
+        );
+        assert_eq!(policy.seen(), vec![stalled.addr]);
+    }
+
+    /// Two stalled answers share one budget: the first dial consumes it, and the second address is
+    /// never asked, so the waits cannot add up past the request's connect budget.
+    #[test]
+    fn a_connect_budget_stops_further_pinned_addresses() {
+        let first = stalled_loopback();
+        let second = stalled_second_loopback(first.addr.port());
+        let policy = ConnectOutcomes::permit_all();
+        let shared = state(policy.clone());
+        let pinned =
+            PinnedDestination::from_ips(first.addr.port(), vec![first.addr.ip(), second.addr.ip()]);
+        let budget = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let (done, finished) = std::sync::mpsc::channel();
+        let policy_for_dial = policy.clone();
+        std::thread::spawn(move || {
+            let result = open_upstream_within(
+                &shared,
+                &connect_to("two-stalls.test", first.addr.port()),
+                &pinned,
+                &RequestId::new("test"),
+                budget,
+            );
+            let _ = done.send((
+                result.is_err(),
+                policy_for_dial.seen(),
+                policy_for_dial.recorded(),
+            ));
+        });
+        let (failed, seen, recorded) = finished
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the dials returned inside the bound");
+        let elapsed = started.elapsed();
+        assert!(failed, "two stalled addresses fail the connect");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "the budget caps both dials together: {elapsed:?}"
+        );
+        assert_eq!(
+            seen,
+            vec![first.addr],
+            "the exhausted budget dials no further address"
+        );
+        assert_eq!(
+            recorded,
+            vec![EffectOutcome::ConnectFailed(io::ErrorKind::TimedOut)]
+        );
+    }
+
+    /// Production `open_upstream` uses the two-second request budget, so a stalled dial records
+    /// `TimedOut` and returns near that bound.
+    #[test]
+    fn open_upstream_bounds_a_stalled_dial_with_the_request_budget() {
+        let stalled = stalled_loopback();
+        let policy = ConnectOutcomes::permit_all();
+        let shared = state(policy.clone());
+        let pinned = PinnedDestination::from_ips(stalled.addr.port(), vec![stalled.addr.ip()]);
+        let started = std::time::Instant::now();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = open_upstream(
+                &shared,
+                &connect_to("stalled.test", stalled.addr.port()),
+                &pinned,
+                &RequestId::new("test"),
+            );
+            let _ = done.send(result.is_err());
+        });
+        let failed = finished
+            .recv_timeout(Duration::from_secs(4))
+            .expect("the dial returned inside the production budget");
+        let elapsed = started.elapsed();
+        assert!(failed, "a stalled dial fails the connect");
+        assert!(
+            elapsed >= Duration::from_millis(1500),
+            "the production budget is two seconds: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "the production dial returned near its budget: {elapsed:?}"
+        );
+        assert_eq!(
+            policy.recorded(),
+            vec![EffectOutcome::ConnectFailed(io::ErrorKind::TimedOut)]
+        );
     }
 }
